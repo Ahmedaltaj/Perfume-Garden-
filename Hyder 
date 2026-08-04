@@ -1,0 +1,1441 @@
+/**
+ * Plugin Name: PG Header 2026 — Perfume Garden
+ * Description: رأس متجر WooCommerce احترافي لحديقة العطور مع بحث فوري، قائمة جانبية، حساب العميل، وسلة AJAX متكاملة.
+ * Version: 6.0.0
+ * Author: Perfume Garden
+ * Text Domain: pg-header-2026
+ */
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+final class PG_Header_2026 {
+	const VERSION      = '6.0.0';
+	const NONCE_ACTION = 'pg2026_header_nonce';
+
+	private static $rendered = false;
+
+	public static function init() {
+		add_action( 'wp_enqueue_scripts', array( __CLASS__, 'enqueue_assets' ), 20 );
+		add_action( 'wp_body_open', array( __CLASS__, 'render' ), 5 );
+		add_action( 'wp_footer', array( __CLASS__, 'render' ), 5 );
+
+		add_action( 'wp_ajax_pg2026_get_cart', array( __CLASS__, 'ajax_get_cart' ) );
+		add_action( 'wp_ajax_nopriv_pg2026_get_cart', array( __CLASS__, 'ajax_get_cart' ) );
+
+		add_action( 'wp_ajax_pg2026_update_qty', array( __CLASS__, 'ajax_update_qty' ) );
+		add_action( 'wp_ajax_nopriv_pg2026_update_qty', array( __CLASS__, 'ajax_update_qty' ) );
+
+		add_action( 'wp_ajax_pg2026_remove_item', array( __CLASS__, 'ajax_remove_item' ) );
+		add_action( 'wp_ajax_nopriv_pg2026_remove_item', array( __CLASS__, 'ajax_remove_item' ) );
+
+		add_action( 'wp_ajax_pg2026_search_products', array( __CLASS__, 'ajax_search_products' ) );
+		add_action( 'wp_ajax_nopriv_pg2026_search_products', array( __CLASS__, 'ajax_search_products' ) );
+
+		add_filter( 'woocommerce_add_to_cart_fragments', array( __CLASS__, 'cart_count_fragment' ) );
+	}
+
+	private static function woo_ready() {
+		return class_exists( 'WooCommerce' ) && function_exists( 'WC' );
+	}
+
+	private static function ensure_cart() {
+		if ( ! self::woo_ready() ) {
+			return false;
+		}
+
+		if ( null === WC()->cart && function_exists( 'wc_load_cart' ) ) {
+			wc_load_cart();
+		}
+
+		return null !== WC()->cart;
+	}
+
+	public static function enqueue_assets() {
+		if ( is_admin() || ! self::woo_ready() ) {
+			return;
+		}
+
+		wp_enqueue_style(
+			'pg2026-almarai',
+			'https://fonts.googleapis.com/css2?family=Almarai:wght@300;400;700;800&display=swap',
+			array(),
+			null
+		);
+
+		wp_add_inline_style( 'pg2026-almarai', self::css() );
+
+		if ( wp_script_is( 'wc-cart-fragments', 'registered' ) ) {
+			wp_enqueue_script( 'wc-cart-fragments' );
+		}
+	}
+
+	private static function page_url( $page, $fallback = '/' ) {
+		$url = '';
+
+		switch ( $page ) {
+			case 'shop':
+				$url = function_exists( 'wc_get_page_permalink' ) ? wc_get_page_permalink( 'shop' ) : '';
+				break;
+			case 'cart':
+				$url = function_exists( 'wc_get_cart_url' ) ? wc_get_cart_url() : '';
+				break;
+			case 'checkout':
+				$url = function_exists( 'wc_get_checkout_url' ) ? wc_get_checkout_url() : '';
+				break;
+			case 'account':
+				$url = function_exists( 'wc_get_page_permalink' ) ? wc_get_page_permalink( 'myaccount' ) : '';
+				break;
+			case 'orders':
+				$url = function_exists( 'wc_get_account_endpoint_url' ) ? wc_get_account_endpoint_url( 'orders' ) : '';
+				break;
+		}
+
+		return $url ? $url : home_url( $fallback );
+	}
+
+	private static function product_category_url( $slug, $fallback ) {
+		$term = get_term_by( 'slug', sanitize_title( $slug ), 'product_cat' );
+
+		if ( $term && ! is_wp_error( $term ) ) {
+			$link = get_term_link( $term );
+			if ( ! is_wp_error( $link ) ) {
+				return $link;
+			}
+		}
+
+		return home_url( $fallback );
+	}
+
+	private static function cart_count() {
+		return self::ensure_cart() ? (int) WC()->cart->get_cart_contents_count() : 0;
+	}
+
+	private static function badge_html( $count = null ) {
+		$count = null === $count ? self::cart_count() : max( 0, (int) $count );
+		$class = $count > 0 ? 'pg-badge on is-on' : 'pg-badge';
+
+		return sprintf(
+			'<span class="%1$s" id="pg-cart-count" data-count="%2$d" aria-live="polite">%2$d</span>',
+			esc_attr( $class ),
+			$count
+		);
+	}
+
+	public static function cart_count_fragment( $fragments ) {
+		$fragments['#pg-cart-count'] = self::badge_html();
+		return $fragments;
+	}
+
+	private static function current_user_name() {
+		if ( ! is_user_logged_in() ) {
+			return '';
+		}
+
+		$user = wp_get_current_user();
+		$name = trim( (string) $user->display_name );
+
+		if ( '' === $name ) {
+			$name = trim( (string) $user->first_name );
+		}
+
+		if ( '' === $name ) {
+			$name = trim( (string) $user->user_login );
+		}
+
+		return $name;
+	}
+
+	private static function config() {
+		return array(
+			'ajaxUrl'   => admin_url( 'admin-ajax.php' ),
+			'nonce'     => wp_create_nonce( self::NONCE_ACTION ),
+			'homeUrl'   => home_url( '/' ),
+			'searchUrl' => home_url( '/' ),
+			'shopUrl'   => self::page_url( 'shop', '/shop/' ),
+			'minSearch' => 3,
+			'i18n'      => array(
+				'loadingCart'   => 'جاري تحميل السلة...',
+				'emptyCart'     => 'السلة فارغة حالياً',
+				'emptyCartSub'  => 'ابدأ بإضافة عطرك المفضل إلى السلة.',
+				'browseShop'    => 'تصفح المنتجات',
+				'loadFailed'    => 'تعذر تحميل السلة',
+				'tryAgain'      => 'حاول مرة أخرى',
+				'updatedTitle'  => 'تم تحديث الكمية',
+				'updatedSub'    => 'تم تعديل محتوى السلة بنجاح',
+				'removedTitle'  => 'تم حذف المنتج',
+				'removedSub'    => 'تمت إزالة المنتج من السلة',
+				'addedTitle'    => 'تمت إضافة المنتج',
+				'addedSub'      => 'تمت الإضافة إلى السلة بنجاح',
+				'updateFailed'  => 'تعذر تحديث السلة',
+				'searching'     => 'جاري البحث...',
+				'noResults'     => 'لا توجد نتائج مطابقة',
+				'searchFailed'  => 'تعذر جلب نتائج البحث',
+				'minChars'      => 'اكتب 3 أحرف أو أكثر للبحث',
+				'networkError'  => 'تعذر الاتصال بالمتجر',
+			),
+		);
+	}
+
+	public static function render() {
+		if ( self::$rendered || is_admin() || ! self::woo_ready() ) {
+			return;
+		}
+
+		self::$rendered = true;
+
+		$home_url     = home_url( '/' );
+		$shop_url     = self::page_url( 'shop', '/shop/' );
+		$cart_url     = self::page_url( 'cart', '/cart/' );
+		$checkout_url = self::page_url( 'checkout', '/checkout/' );
+		$account_url  = self::page_url( 'account', '/my-account/' );
+		$orders_url   = self::page_url( 'orders', '/my-account/orders/' );
+		$brands_url   = home_url( '/brands/' );
+		$contact_url  = home_url( '/contact/' );
+
+		$men_url      = self::product_category_url( 'men', '/product-category/men/' );
+		$women_url    = self::product_category_url( 'women', '/product-category/women/' );
+		$unisex_url   = self::product_category_url( 'unisex', '/product-category/unisex/' );
+		$children_url = self::product_category_url( 'children', '/product-category/children/' );
+
+		$user_name    = self::current_user_name();
+		$is_logged_in = is_user_logged_in();
+		$count        = self::cart_count();
+		$config       = wp_json_encode( self::config(), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES );
+		?>
+		<div id="pg2026" data-version="<?php echo esc_attr( self::VERSION ); ?>">
+			<header class="pg-header" lang="ar" aria-label="رأس الموقع">
+				<div class="pg-shell">
+					<div class="pg-right">
+						<button class="pg-btn pg-btn-menu" id="pg-open-drawer" aria-label="فتح قائمة المتجر" aria-controls="pg-drawer" aria-expanded="false" type="button">
+							<svg class="pg-ic" viewBox="0 0 24 24" aria-hidden="true">
+								<path d="M5 7h14"></path><path d="M5 12h14"></path><path d="M5 17h14"></path>
+							</svg>
+						</button>
+
+						<button class="pg-btn pg-btn-search" id="pg-open-search" aria-label="البحث في المنتجات" aria-controls="pg-searchOverlay" aria-expanded="false" type="button">
+							<svg class="pg-ic" viewBox="0 0 24 24" aria-hidden="true">
+								<circle cx="10.8" cy="10.8" r="7.2"></circle><path d="m16.2 16.2 4.3 4.3"></path>
+							</svg>
+						</button>
+					</div>
+
+					<div class="pg-center">
+						<a class="pg-logo" href="<?php echo esc_url( $home_url ); ?>" aria-label="الصفحة الرئيسية — حديقة العطور">
+							<span class="pg-logoMark" aria-hidden="true">
+								<svg viewBox="0 0 40 40"><path d="M20 5c3.8 4.2 5.7 8 5.7 11.2 0 3.8-2.5 6.8-5.7 6.8s-5.7-3-5.7-6.8C14.3 13 16.2 9.2 20 5Z"></path><path d="M11.5 18.2c-3.6 1.1-6 3.1-6 5.8 0 4 4.4 7 10.5 7 1.5 0 2.9-.2 4-.6"></path><path d="M28.5 18.2c3.6 1.1 6 3.1 6 5.8 0 4-4.4 7-10.5 7-1.5 0-2.9-.2-4-.6"></path></svg>
+							</span>
+							<span class="pg-logoCopy">
+								<span class="pg-logoText">حديقة العطور</span>
+								<span class="pg-logoSub">PERFUME GARDEN</span>
+							</span>
+						</a>
+					</div>
+
+					<div class="pg-left">
+						<button class="pg-btn pg-btn-cart" id="pg-open-cart" aria-label="فتح سلة المشتريات" aria-controls="pg-cartDrawer" aria-expanded="false" type="button">
+							<svg class="pg-ic" viewBox="0 0 24 24" aria-hidden="true">
+								<path d="M7.2 7h13.3l-1.1 6.8a2.2 2.2 0 0 1-2.2 1.8H9.5a2.2 2.2 0 0 1-2.2-1.8L5.8 5A1.8 1.8 0 0 0 4 3.5H2.5"></path><circle cx="9.3" cy="19.5" r="1.2"></circle><circle cx="17.7" cy="19.5" r="1.2"></circle>
+							</svg>
+							<?php echo self::badge_html( $count ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+						</button>
+					</div>
+				</div>
+			</header>
+
+			<div class="pg-searchOverlay" id="pg-searchOverlay" aria-hidden="true">
+				<div class="pg-searchModal" role="dialog" aria-modal="true" aria-labelledby="pg-search-title">
+					<div class="pg-searchTop">
+						<div>
+							<div class="pg-searchEyebrow">بحث سريع</div>
+							<div class="pg-searchTitle" id="pg-search-title">ابحث عن عطر، ماركة أو قسم</div>
+						</div>
+						<button class="pg-closeIcon" id="pg-close-search" aria-label="إغلاق البحث" type="button">
+							<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12"></path><path d="M18 6 6 18"></path></svg>
+						</button>
+					</div>
+
+					<div class="pg-searchbar">
+						<div class="pg-inputWrap">
+							<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="7.2"></circle><path d="m16.2 16.2 4.3 4.3"></path></svg>
+							<input class="pg-input" id="pg-q" type="search" placeholder="اكتب اسم العطر أو العلامة التجارية..." autocomplete="off" enterkeyhint="search" aria-describedby="pg-search-hint">
+						</div>
+						<button class="pg-go" id="pg-go" type="button">عرض النتائج</button>
+					</div>
+
+					<div class="pg-searchHint" id="pg-search-hint">اكتب 3 أحرف أو أكثر لعرض النتائج الفورية.</div>
+					<div class="pg-results" id="pg-results" aria-live="polite"></div>
+				</div>
+			</div>
+
+			<div class="pg-overlay" id="pg-overlay" aria-hidden="true"></div>
+
+			<aside class="pg-drawer" id="pg-drawer" lang="ar" aria-label="قائمة المتجر" aria-hidden="true">
+				<div class="pg-drawerHead">
+					<div class="pg-titleRow">
+						<div>
+							<div class="pg-drawerKicker">حديقة العطور</div>
+							<div class="pg-drawerTitle">قائمة المتجر</div>
+						</div>
+						<button class="pg-closeIcon" id="pg-close" aria-label="إغلاق القائمة" type="button">
+							<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12"></path><path d="M18 6 6 18"></path></svg>
+						</button>
+					</div>
+
+					<div class="pg-accountBox">
+						<a class="pg-accountLink" href="<?php echo esc_url( $account_url ); ?>" aria-label="حسابي">
+							<span class="pg-accountAvatar" aria-hidden="true">
+								<svg viewBox="0 0 24 24"><path d="M20 21a8 8 0 0 0-16 0"></path><circle cx="12" cy="7.5" r="4.5"></circle></svg>
+							</span>
+							<span class="pg-accountMeta">
+								<span class="pg-accountName">
+									<?php echo $is_logged_in ? esc_html( 'مرحباً ' . $user_name ) : 'حسابي'; ?>
+								</span>
+								<span class="pg-accountSub">
+									<?php echo $is_logged_in ? 'إدارة الحساب والطلبات والعناوين' : 'سجل الدخول للوصول إلى طلباتك وحسابك'; ?>
+								</span>
+							</span>
+							<span class="pg-accountArrow" aria-hidden="true">‹</span>
+						</a>
+
+						<div class="pg-authBtns">
+							<?php if ( $is_logged_in ) : ?>
+								<a class="pg-authBtn pg-accountBtn" href="<?php echo esc_url( $account_url ); ?>">
+									<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 21a8 8 0 0 0-16 0"></path><circle cx="12" cy="7.5" r="4.5"></circle></svg>
+									<span>تفاصيل الحساب</span>
+								</a>
+								<a class="pg-authBtn pg-ordersBtn" href="<?php echo esc_url( $orders_url ); ?>">
+									<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h12v17H6z"></path><path d="M9 8h6"></path><path d="M9 12h6"></path><path d="M9 16h4"></path></svg>
+									<span>طلباتي</span>
+								</a>
+							<?php else : ?>
+								<a class="pg-authBtn pg-accountBtn" href="<?php echo esc_url( $account_url ); ?>">
+									<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-3"></path><path d="m10 17 5-5-5-5"></path><path d="M15 12H4"></path></svg>
+									<span>تسجيل الدخول</span>
+								</a>
+							<?php endif; ?>
+						</div>
+					</div>
+				</div>
+
+				<div class="pg-drawerBody">
+					<div class="pg-sectionLabel">تصفح الأقسام</div>
+
+					<nav class="pg-categoryNav" aria-label="أقسام المنتجات">
+						<a href="<?php echo esc_url( $men_url ); ?>" class="pg-navCard">
+							<span class="pg-navIcon"><svg viewBox="0 0 24 24"><circle cx="12" cy="7" r="3.5"></circle><path d="M5.5 21v-2.5a6.5 6.5 0 0 1 13 0V21"></path></svg></span>
+							<span class="pg-navCopy"><strong>عطور رجالية</strong><small>اختيارات فاخرة للرجل</small></span><span class="pg-navArrow">‹</span>
+						</a>
+						<a href="<?php echo esc_url( $women_url ); ?>" class="pg-navCard">
+							<span class="pg-navIcon"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"></circle><path d="M12 12v9"></path><path d="M8.5 17.5h7"></path></svg></span>
+							<span class="pg-navCopy"><strong>عطور نسائية</strong><small>روائح أنيقة ومتنوعة</small></span><span class="pg-navArrow">‹</span>
+						</a>
+						<a href="<?php echo esc_url( $unisex_url ); ?>" class="pg-navCard">
+							<span class="pg-navIcon"><svg viewBox="0 0 24 24"><circle cx="9" cy="9" r="4"></circle><circle cx="15" cy="15" r="4"></circle></svg></span>
+							<span class="pg-navCopy"><strong>عطور للجنسين</strong><small>روائح تناسب الجميع</small></span><span class="pg-navArrow">‹</span>
+						</a>
+						<a href="<?php echo esc_url( $children_url ); ?>" class="pg-navCard">
+							<span class="pg-navIcon"><svg viewBox="0 0 24 24"><path d="M8 10a4 4 0 1 1 8 0"></path><path d="M5 21a7 7 0 0 1 14 0"></path><path d="M8.5 5.5 7 3"></path><path d="m15.5 5.5 1.5-2.5"></path></svg></span>
+							<span class="pg-navCopy"><strong>عطور الأطفال</strong><small>خيارات لطيفة ومحببة</small></span><span class="pg-navArrow">‹</span>
+						</a>
+					</nav>
+
+					<div class="pg-sectionLabel pg-sectionLabel-spaced">روابط مهمة</div>
+
+					<nav class="pg-mainLinks" aria-label="روابط المتجر">
+						<a href="<?php echo esc_url( $home_url ); ?>" class="pg-mainLink"><span><svg viewBox="0 0 24 24"><path d="m3 11 9-8 9 8"></path><path d="M5 10v11h14V10"></path><path d="M9 21v-7h6v7"></path></svg>الرئيسية</span><b>‹</b></a>
+						<a href="<?php echo esc_url( $shop_url ); ?>" class="pg-mainLink"><span><svg viewBox="0 0 24 24"><path d="M4 8h16l-1 13H5L4 8Z"></path><path d="M8 8a4 4 0 0 1 8 0"></path></svg>جميع المنتجات</span><b>‹</b></a>
+						<a href="<?php echo esc_url( $brands_url ); ?>" class="pg-mainLink"><span><svg viewBox="0 0 24 24"><path d="M20 13 11 22l-9-9V4h9l9 9Z"></path><circle cx="7" cy="9" r="1.5"></circle></svg>العلامات التجارية</span><b>‹</b></a>
+						<a href="<?php echo esc_url( $orders_url ); ?>" class="pg-mainLink"><span><svg viewBox="0 0 24 24"><path d="M6 3.5h12v17H6z"></path><path d="M9 8h6"></path><path d="M9 12h6"></path><path d="M9 16h4"></path></svg>طلباتي</span><b>‹</b></a>
+						<a href="<?php echo esc_url( $contact_url ); ?>" class="pg-mainLink"><span><svg viewBox="0 0 24 24"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4v8Z"></path></svg>تواصل معنا</span><b>‹</b></a>
+					</nav>
+
+					<div class="pg-drawerTrust">
+						<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4.5 6v5.4c0 4.7 3.2 8.6 7.5 9.6 4.3-1 7.5-4.9 7.5-9.6V6L12 3Z"></path><path d="m8.5 12 2.2 2.2 4.8-5"></path></svg>
+						<span><strong>تسوّق بسهولة وثقة</strong><small>واجهة سريعة وتجربة شراء محسّنة لجميع الأجهزة.</small></span>
+					</div>
+				</div>
+			</aside>
+
+			<aside class="pg-cartDrawer" id="pg-cartDrawer" lang="ar" aria-label="سلة المشتريات" aria-hidden="true">
+				<div class="pg-cartHead">
+					<div>
+						<div class="pg-drawerKicker">مشترياتك</div>
+						<div class="pg-cartTitle">سلة المشتريات <span id="pg-cart-head-count"><?php echo esc_html( $count ); ?></span></div>
+					</div>
+					<button class="pg-closeIcon" id="pg-cartClose" aria-label="إغلاق السلة" type="button">
+						<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12"></path><path d="M18 6 6 18"></path></svg>
+					</button>
+				</div>
+
+				<div class="pg-cartBody" id="pg-cartBody" aria-live="polite">
+					<div class="pg-cartLoading"><span class="pg-spinner"></span><span>جاري تحميل السلة...</span></div>
+				</div>
+
+				<div class="pg-cartFoot" id="pg-cartFoot">
+					<div class="pg-cartTotal">
+						<span>الإجمالي</span>
+						<strong id="pg-cartTotalPrice"><?php echo wp_kses_post( self::ensure_cart() ? WC()->cart->get_cart_total() : wc_price( 0 ) ); ?></strong>
+					</div>
+					<div class="pg-cartNote">تُحسب رسوم الشحن عند إتمام الطلب.</div>
+					<div class="pg-cartBtns">
+						<a href="<?php echo esc_url( $checkout_url ); ?>" class="pg-cartBtn pg-cartBtnPrimary" id="pg-checkout-btn">إتمام الطلب</a>
+						<a href="<?php echo esc_url( $cart_url ); ?>" class="pg-cartBtn pg-cartBtnSecondary">عرض السلة</a>
+					</div>
+				</div>
+			</aside>
+
+			<div class="pg-toastWrap" id="pg-toastWrap" aria-live="polite" aria-atomic="true"></div>
+		</div>
+
+		<script>
+		window.PG2026_CONFIG = <?php echo $config; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>;
+		<?php echo self::javascript(); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+		</script>
+		<?php
+	}
+
+	private static function verify_ajax() {
+		if ( ! self::woo_ready() ) {
+			wp_send_json_error( array( 'message' => 'WooCommerce is unavailable.' ), 503 );
+		}
+
+		check_ajax_referer( self::NONCE_ACTION, 'nonce' );
+
+		if ( ! self::ensure_cart() ) {
+			wp_send_json_error( array( 'message' => 'Cart is unavailable.' ), 503 );
+		}
+	}
+
+	private static function cart_payload() {
+		if ( ! self::ensure_cart() ) {
+			return array(
+				'count'       => 0,
+				'items'       => array(),
+				'total_html'  => function_exists( 'wc_price' ) ? wc_price( 0 ) : '0',
+				'is_empty'    => true,
+				'cart_hash'   => '',
+			);
+		}
+
+		$items = array();
+
+		foreach ( WC()->cart->get_cart() as $cart_item_key => $cart_item ) {
+			$product = isset( $cart_item['data'] ) && $cart_item['data'] instanceof WC_Product ? $cart_item['data'] : false;
+
+			if ( ! $product || ! $product->exists() ) {
+				continue;
+			}
+
+			$quantity      = max( 1, (int) $cart_item['quantity'] );
+			$image_id      = $product->get_image_id();
+			$thumbnail     = $image_id ? wp_get_attachment_image_url( $image_id, 'woocommerce_thumbnail' ) : wc_placeholder_img_src( 'woocommerce_thumbnail' );
+			$line_total    = (float) $cart_item['line_total'] + (float) $cart_item['line_tax'];
+			$line_subtotal = (float) $cart_item['line_subtotal'] + (float) $cart_item['line_subtotal_tax'];
+			$has_discount  = $line_subtotal > $line_total + 0.0001;
+			$max_quantity  = $product->get_max_purchase_quantity();
+			$permalink     = $product->is_visible() ? $product->get_permalink( $cart_item ) : '';
+
+			$items[] = array(
+				'key'               => $cart_item_key,
+				'product_id'        => $product->get_id(),
+				'name'              => wp_strip_all_tags( $product->get_name() ),
+				'permalink'         => $permalink,
+				'thumbnail'         => $thumbnail,
+				'quantity'          => $quantity,
+				'max_quantity'      => $max_quantity > 0 ? (int) $max_quantity : 0,
+				'sold_individually' => $product->is_sold_individually(),
+				'line_total_html'   => wc_price( $line_total ),
+				'line_old_html'     => $has_discount ? wc_price( $line_subtotal ) : '',
+			);
+		}
+
+		return array(
+			'count'      => (int) WC()->cart->get_cart_contents_count(),
+			'items'      => $items,
+			'total_html' => WC()->cart->get_cart_total(),
+			'is_empty'   => empty( $items ),
+			'cart_hash'  => WC()->cart->get_cart_hash(),
+		);
+	}
+
+	public static function ajax_get_cart() {
+		self::verify_ajax();
+		wp_send_json_success( self::cart_payload() );
+	}
+
+	public static function ajax_update_qty() {
+		self::verify_ajax();
+
+		$key      = isset( $_POST['key'] ) ? wc_clean( wp_unslash( $_POST['key'] ) ) : '';
+		$quantity = isset( $_POST['quantity'] ) ? wc_stock_amount( wp_unslash( $_POST['quantity'] ) ) : 0;
+
+		if ( '' === $key || ! isset( WC()->cart->get_cart()[ $key ] ) ) {
+			wp_send_json_error( array( 'message' => 'عنصر السلة غير موجود.' ), 404 );
+		}
+
+		$cart_item = WC()->cart->get_cart()[ $key ];
+		$product   = isset( $cart_item['data'] ) && $cart_item['data'] instanceof WC_Product ? $cart_item['data'] : false;
+
+		if ( ! $product ) {
+			wp_send_json_error( array( 'message' => 'تعذر العثور على المنتج.' ), 404 );
+		}
+
+		if ( $quantity <= 0 ) {
+			WC()->cart->remove_cart_item( $key );
+		} else {
+			if ( $product->is_sold_individually() ) {
+				$quantity = 1;
+			}
+
+			$max = $product->get_max_purchase_quantity();
+			if ( $max > 0 ) {
+				$quantity = min( $quantity, $max );
+			}
+
+			if ( $quantity < 1 ) {
+				$quantity = 1;
+			}
+
+			$updated = WC()->cart->set_quantity( $key, $quantity, true );
+
+			if ( false === $updated ) {
+				wp_send_json_error( array( 'message' => 'تعذر تحديث كمية المنتج.' ), 400 );
+			}
+		}
+
+		WC()->cart->calculate_totals();
+		WC()->cart->set_session();
+
+		wp_send_json_success( self::cart_payload() );
+	}
+
+	public static function ajax_remove_item() {
+		self::verify_ajax();
+
+		$key = isset( $_POST['key'] ) ? wc_clean( wp_unslash( $_POST['key'] ) ) : '';
+
+		if ( '' === $key || ! isset( WC()->cart->get_cart()[ $key ] ) ) {
+			wp_send_json_error( array( 'message' => 'عنصر السلة غير موجود.' ), 404 );
+		}
+
+		if ( ! WC()->cart->remove_cart_item( $key ) ) {
+			wp_send_json_error( array( 'message' => 'تعذر حذف المنتج.' ), 400 );
+		}
+
+		WC()->cart->calculate_totals();
+		WC()->cart->set_session();
+
+		wp_send_json_success( self::cart_payload() );
+	}
+
+	public static function ajax_search_products() {
+		self::verify_ajax();
+
+		$query = isset( $_POST['query'] ) ? sanitize_text_field( wp_unslash( $_POST['query'] ) ) : '';
+		$len   = function_exists( 'mb_strlen' ) ? mb_strlen( $query ) : strlen( $query );
+
+		if ( $len < 3 ) {
+			wp_send_json_success( array( 'items' => array() ) );
+		}
+
+		$tax_query = array();
+		if ( taxonomy_exists( 'product_visibility' ) ) {
+			$tax_query[] = array(
+				'taxonomy' => 'product_visibility',
+				'field'    => 'name',
+				'terms'    => array( 'exclude-from-search' ),
+				'operator' => 'NOT IN',
+			);
+		}
+
+		$args = array(
+			'post_type'           => 'product',
+			'post_status'         => 'publish',
+			'posts_per_page'      => 6,
+			's'                   => $query,
+			'fields'              => 'ids',
+			'orderby'             => 'relevance',
+			'order'               => 'DESC',
+			'no_found_rows'       => true,
+			'ignore_sticky_posts' => true,
+		);
+
+		if ( ! empty( $tax_query ) ) {
+			$args['tax_query'] = $tax_query; // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_tax_query
+		}
+
+		$wp_query = new WP_Query( $args );
+		$items    = array();
+
+		foreach ( $wp_query->posts as $product_id ) {
+			$product = wc_get_product( $product_id );
+
+			if ( ! $product || ! $product->is_visible() ) {
+				continue;
+			}
+
+			$image_id  = $product->get_image_id();
+			$thumbnail = $image_id ? wp_get_attachment_image_url( $image_id, 'woocommerce_thumbnail' ) : wc_placeholder_img_src( 'woocommerce_thumbnail' );
+
+			$items[] = array(
+				'id'         => $product->get_id(),
+				'name'       => wp_strip_all_tags( $product->get_name() ),
+				'permalink'  => $product->get_permalink(),
+				'thumbnail'  => $thumbnail,
+				'price_html' => $product->get_price_html(),
+			);
+		}
+
+		wp_reset_postdata();
+		wp_send_json_success( array( 'items' => $items ) );
+	}
+
+	private static function css() {
+		return <<<'CSS'
+:root{
+  --pg-brand:#a85717;
+  --pg-brand-deep:#7e3e0e;
+  --pg-brand2:#d39a52;
+  --pg-gold:#e8c087;
+  --pg-ink:#111214;
+  --pg-muted:#6f6f72;
+  --pg-bg:#f7f3ee;
+  --pg-surface:#ffffff;
+  --pg-line:rgba(17,18,20,.09);
+  --pg-shadow:0 26px 80px rgba(26,18,12,.18);
+  --pg-shadow-soft:0 14px 42px rgba(26,18,12,.11);
+  --pg-r-xl:24px;
+  --pg-r-lg:20px;
+  --pg-r-md:16px;
+  --pg-btn:50px;
+  --pg-icon:23px;
+  --pg-header-h:74px;
+  --pg-ease:cubic-bezier(.18,.9,.18,1);
+  --pg-t:260ms var(--pg-ease);
+}
+
+html{scroll-padding-top:112px}
+body.pg2026-has-header{padding-top:98px!important}
+body.pg2026-lock{overflow:hidden!important;touch-action:none}
+
+#pg2026,#pg2026 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+#pg2026{direction:rtl;font-family:'Almarai',Tahoma,Arial,sans-serif!important;color:var(--pg-ink)}
+#pg2026 button,#pg2026 input{font:inherit}
+#pg2026 button:focus-visible,#pg2026 a:focus-visible,#pg2026 input:focus-visible{outline:3px solid rgba(211,154,82,.35)!important;outline-offset:3px}
+
+#masthead,.ast-primary-header-bar,.ast-mobile-header-wrap,.ast-desktop-header,.ast-mobile-header,.main-header-bar-wrap{display:none!important}
+
+#pg2026 .pg-header{position:fixed;inset:12px 0 auto;z-index:10000;pointer-events:none;transition:transform var(--pg-t)}
+#pg2026 .pg-header *{pointer-events:auto}
+body.admin-bar #pg2026 .pg-header{top:44px}
+
+#pg2026 .pg-shell{width:min(1220px,calc(100% - 28px));height:var(--pg-header-h);margin:auto;padding:0 14px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:14px;position:relative;overflow:visible;border-radius:var(--pg-r-xl);background:linear-gradient(180deg,rgba(255,255,255,.97),rgba(255,252,248,.91));border:1px solid rgba(126,62,14,.13);box-shadow:var(--pg-shadow-soft);backdrop-filter:blur(18px) saturate(155%);-webkit-backdrop-filter:blur(18px) saturate(155%);transition:box-shadow var(--pg-t),transform var(--pg-t),background var(--pg-t)}
+#pg2026 .pg-header.is-scrolled .pg-shell{box-shadow:0 16px 48px rgba(26,18,12,.16);background:rgba(255,255,255,.96);transform:translateY(-3px)}
+#pg2026 .pg-shell:before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;background:linear-gradient(120deg,rgba(168,87,23,.6),rgba(232,192,135,.12) 35%,rgba(255,255,255,.55) 55%,rgba(168,87,23,.3));-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+#pg2026 .pg-shell:after{content:"";position:absolute;width:260px;height:180px;left:12%;top:-125px;background:radial-gradient(circle,rgba(211,154,82,.18),transparent 68%);pointer-events:none}
+
+#pg2026 .pg-right,#pg2026 .pg-left{display:flex;align-items:center;gap:10px;min-width:0;position:relative;z-index:1}
+#pg2026 .pg-right{justify-content:flex-start}
+#pg2026 .pg-left{justify-content:flex-end}
+#pg2026 .pg-center{display:flex;align-items:center;justify-content:center;min-width:0;position:relative;z-index:1}
+
+#pg2026 .pg-btn{width:var(--pg-btn)!important;height:var(--pg-btn)!important;min-width:var(--pg-btn)!important;min-height:var(--pg-btn)!important;border-radius:17px!important;display:flex!important;align-items:center!important;justify-content:center!important;background:linear-gradient(180deg,#1a1b1d,#090a0b)!important;border:1px solid rgba(255,255,255,.11)!important;box-shadow:0 10px 26px rgba(0,0,0,.16),inset 0 1px 0 rgba(255,255,255,.08);color:#fff!important;cursor:pointer!important;transition:transform var(--pg-t),box-shadow var(--pg-t),filter var(--pg-t),border-color var(--pg-t);position:relative!important;user-select:none!important;text-decoration:none!important;padding:0!important;line-height:1!important}
+#pg2026 .pg-btn:hover{transform:translateY(-2px);filter:brightness(1.08);border-color:rgba(211,154,82,.38)!important;box-shadow:0 17px 38px rgba(0,0,0,.2)}
+#pg2026 .pg-btn:active{transform:translateY(0) scale(.97)}
+#pg2026 .pg-ic{width:var(--pg-icon)!important;height:var(--pg-icon)!important;display:block!important;fill:none!important;stroke:currentColor!important;stroke-width:1.85!important;stroke-linecap:round!important;stroke-linejoin:round!important}
+
+#pg2026 .pg-logo{display:flex;align-items:center;justify-content:center;gap:10px;text-decoration:none!important;min-width:0}
+#pg2026 .pg-logoMark{width:38px;height:38px;border-radius:14px;display:grid;place-items:center;background:linear-gradient(145deg,rgba(168,87,23,.13),rgba(211,154,82,.06));border:1px solid rgba(168,87,23,.16);box-shadow:inset 0 1px 0 rgba(255,255,255,.85),0 9px 20px rgba(168,87,23,.09);flex:0 0 38px}
+#pg2026 .pg-logoMark svg{width:29px;height:29px;fill:none;stroke:var(--pg-brand);stroke-width:1.55;stroke-linecap:round;stroke-linejoin:round}
+#pg2026 .pg-logoCopy{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-width:0}
+#pg2026 .pg-logoText{font-weight:800;letter-spacing:.15px;font-size:20px;color:var(--pg-brand)!important;line-height:1.05;white-space:nowrap}
+#pg2026 .pg-logoSub{font-size:8px;letter-spacing:2.4px;color:rgba(17,18,20,.48);font-weight:800;line-height:1;direction:ltr}
+
+#pg2026 .pg-badge{position:absolute!important;top:-7px;right:-7px;width:21px;height:21px;border-radius:999px;background:linear-gradient(135deg,var(--pg-brand),var(--pg-brand2))!important;border:2px solid #fff!important;color:#fff!important;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:800;box-shadow:0 5px 13px rgba(168,87,23,.35);transform:scale(.55);opacity:0;transition:180ms var(--pg-ease)}
+#pg2026 .pg-badge.on,#pg2026 .pg-badge.is-on{opacity:1;transform:scale(1)}
+
+#pg2026 .pg-overlay,#pg2026 .pg-searchOverlay{position:fixed;inset:0;background:rgba(10,8,7,.48);backdrop-filter:blur(7px);-webkit-backdrop-filter:blur(7px);opacity:0;visibility:hidden;pointer-events:none;transition:opacity var(--pg-t),visibility var(--pg-t);}
+#pg2026 .pg-overlay{z-index:20000}
+#pg2026 .pg-searchOverlay{z-index:25000;padding:clamp(72px,14vh,140px) 14px 30px;overflow:auto}
+#pg2026 .pg-overlay.on,#pg2026 .pg-searchOverlay.on{opacity:1;visibility:visible;pointer-events:auto}
+
+#pg2026 .pg-searchModal{width:min(780px,100%);margin:0 auto;border-radius:28px;background:linear-gradient(180deg,rgba(255,255,255,.99),rgba(251,247,242,.97));border:1px solid rgba(126,62,14,.14);box-shadow:var(--pg-shadow);overflow:hidden;transform:translateY(-18px) scale(.975);opacity:0;transition:var(--pg-t)}
+#pg2026 .pg-searchOverlay.on .pg-searchModal{transform:translateY(0) scale(1);opacity:1}
+#pg2026 .pg-searchTop{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:20px 20px 16px;border-bottom:1px solid var(--pg-line);position:relative}
+#pg2026 .pg-searchTop:after{content:"";position:absolute;left:24px;right:24px;bottom:-1px;height:2px;border-radius:99px;background:linear-gradient(90deg,transparent,rgba(168,87,23,.62),transparent)}
+#pg2026 .pg-searchEyebrow,#pg2026 .pg-drawerKicker{font-size:10px;color:var(--pg-brand);font-weight:800;letter-spacing:.4px;margin-bottom:4px}
+#pg2026 .pg-searchTitle{font-size:18px;font-weight:800;color:var(--pg-ink)}
+#pg2026 .pg-closeIcon{width:44px!important;height:44px!important;min-width:44px!important;border-radius:15px!important;border:1px solid rgba(17,18,20,.1)!important;background:linear-gradient(180deg,#17181a,#090a0b)!important;color:#fff!important;cursor:pointer;display:grid!important;place-items:center!important;padding:0!important;box-shadow:0 10px 22px rgba(0,0,0,.14);transition:var(--pg-t)}
+#pg2026 .pg-closeIcon:hover{transform:rotate(4deg) translateY(-1px);filter:brightness(1.08)}
+#pg2026 .pg-closeIcon svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round}
+#pg2026 .pg-searchbar{display:grid;grid-template-columns:1fr auto;gap:10px;align-items:center;padding:18px 18px 8px}
+#pg2026 .pg-inputWrap{height:52px;border-radius:17px;border:1px solid rgba(17,18,20,.12);background:rgba(17,18,20,.035);display:flex;align-items:center;gap:10px;padding:0 14px;transition:var(--pg-t)}
+#pg2026 .pg-inputWrap:focus-within{border-color:rgba(168,87,23,.42);box-shadow:0 0 0 5px rgba(168,87,23,.09);background:#fff}
+#pg2026 .pg-inputWrap svg{width:21px;height:21px;fill:none;stroke:var(--pg-brand);stroke-width:1.8;stroke-linecap:round;flex:0 0 21px}
+#pg2026 .pg-input{flex:1;height:100%;min-width:0;border:0!important;background:transparent!important;padding:0!important;font-size:14px!important;color:var(--pg-ink)!important;box-shadow:none!important;outline:none!important}
+#pg2026 .pg-input::placeholder{color:rgba(17,18,20,.42)!important}
+#pg2026 .pg-go{height:52px;padding:0 20px;border-radius:17px;border:0!important;background:linear-gradient(135deg,var(--pg-brand),var(--pg-brand2))!important;color:#fff!important;font-weight:800!important;cursor:pointer;white-space:nowrap;box-shadow:0 12px 28px rgba(168,87,23,.2);transition:var(--pg-t)}
+#pg2026 .pg-go:hover{transform:translateY(-2px);filter:brightness(1.05)}
+#pg2026 .pg-searchHint{padding:0 20px 9px;font-size:11px;color:rgba(17,18,20,.5);font-weight:700}
+#pg2026 .pg-results{max-height:min(430px,52vh);overflow:auto;padding:2px 12px 16px;scrollbar-width:thin;scrollbar-color:rgba(168,87,23,.35) transparent}
+#pg2026 .pg-resultState{padding:30px 18px;text-align:center;color:rgba(17,18,20,.58);font-weight:800;font-size:13px}
+#pg2026 .pg-resultState .pg-spinner{margin:0 auto 10px}
+#pg2026 .pg-item{display:grid;grid-template-columns:64px 1fr auto;gap:13px;align-items:center;padding:11px;margin:8px 3px 0;border-radius:19px;text-decoration:none!important;color:var(--pg-ink)!important;background:rgba(255,255,255,.82);border:1px solid var(--pg-line);transition:var(--pg-t);box-shadow:0 8px 18px rgba(0,0,0,.035)}
+#pg2026 .pg-item:hover{transform:translateY(-2px);background:#fff;border-color:rgba(168,87,23,.2);box-shadow:0 14px 28px rgba(26,18,12,.08)}
+#pg2026 .pg-thumb{width:64px;height:64px;border-radius:16px;object-fit:cover;background:#fff;border:1px solid var(--pg-line);display:block}
+#pg2026 .pg-name{font-weight:800;font-size:13px;line-height:1.55;color:var(--pg-ink)}
+#pg2026 .pg-price{color:var(--pg-brand);font-weight:800;font-size:12px;margin-top:4px}
+#pg2026 .pg-price del{opacity:.45;margin-inline-end:5px}.pg-price ins{text-decoration:none}
+#pg2026 .pg-resultArrow{width:32px;height:32px;border-radius:11px;display:grid;place-items:center;background:rgba(168,87,23,.08);color:var(--pg-brand);font-weight:800}
+
+#pg2026 .pg-drawer,#pg2026 .pg-cartDrawer{position:fixed;top:0;height:100dvh;background:linear-gradient(180deg,rgba(255,255,255,.99),rgba(248,244,239,.98));box-shadow:0 0 80px rgba(0,0,0,.22);transition:520ms cubic-bezier(.18,.9,.18,1);z-index:20001;display:flex;flex-direction:column;visibility:hidden;color:var(--pg-ink)}
+#pg2026 .pg-drawer{right:0;width:min(390px,92vw);border-left:1px solid rgba(17,18,20,.1);transform:translateX(104%)}
+#pg2026 .pg-cartDrawer{left:0;width:min(430px,94vw);border-right:1px solid rgba(17,18,20,.1);transform:translateX(-104%)}
+#pg2026 .pg-drawer.on,#pg2026 .pg-cartDrawer.on{transform:translateX(0);visibility:visible}
+#pg2026 .pg-drawerHead{padding:20px 18px 15px;border-bottom:1px solid var(--pg-line);background:linear-gradient(180deg,rgba(255,255,255,.98),rgba(255,251,247,.9))}
+#pg2026 .pg-titleRow,#pg2026 .pg-cartHead{display:flex;align-items:center;justify-content:space-between;gap:14px}
+#pg2026 .pg-drawerTitle,#pg2026 .pg-cartTitle{font-size:19px;font-weight:800;color:var(--pg-ink)}
+#pg2026 .pg-cartTitle{display:flex;align-items:center;gap:8px}
+#pg2026 .pg-cartTitle span{min-width:25px;height:25px;padding:0 7px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;background:rgba(168,87,23,.1);color:var(--pg-brand);font-size:11px}
+
+#pg2026 .pg-accountBox{margin-top:15px;padding:13px;border-radius:22px;background:linear-gradient(145deg,#fff,#f8f2eb);border:1px solid rgba(168,87,23,.12);box-shadow:inset 0 1px 0 rgba(255,255,255,.9),0 12px 28px rgba(26,18,12,.055)}
+#pg2026 .pg-accountLink{display:flex;align-items:center;gap:12px;text-decoration:none!important;color:var(--pg-ink)!important}
+#pg2026 .pg-accountAvatar{width:48px;height:48px;border-radius:17px;display:grid;place-items:center;background:linear-gradient(135deg,rgba(168,87,23,.15),rgba(211,154,82,.08));border:1px solid rgba(168,87,23,.15);color:var(--pg-brand);flex:0 0 48px}
+#pg2026 .pg-accountAvatar svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round}
+#pg2026 .pg-accountMeta{min-width:0;display:flex;flex-direction:column;gap:4px;flex:1}
+#pg2026 .pg-accountName{font-weight:800;font-size:14px;line-height:1.35;color:var(--pg-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#pg2026 .pg-accountSub{font-size:11px;color:rgba(17,18,20,.56);font-weight:700;line-height:1.45}
+#pg2026 .pg-accountArrow{font-size:22px;color:var(--pg-brand);font-weight:800}
+#pg2026 .pg-authBtns{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:12px}
+#pg2026 .pg-authBtns:has(.pg-accountBtn:only-child){grid-template-columns:1fr}
+#pg2026 .pg-authBtn{height:44px;border-radius:15px;display:flex;align-items:center;justify-content:center;gap:7px;text-decoration:none!important;font-size:12px;font-weight:800!important;transition:var(--pg-t)}
+#pg2026 .pg-authBtn svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#pg2026 .pg-accountBtn{background:linear-gradient(135deg,var(--pg-brand),var(--pg-brand2))!important;color:#fff!important;box-shadow:0 10px 23px rgba(168,87,23,.18)}
+#pg2026 .pg-ordersBtn{background:#fff!important;color:var(--pg-ink)!important;border:1px solid var(--pg-line)}
+#pg2026 .pg-authBtn:hover{transform:translateY(-1px);filter:brightness(1.03)}
+
+#pg2026 .pg-drawerBody{flex:1;overflow:auto;padding:16px 14px 22px;overscroll-behavior:contain}
+#pg2026 .pg-sectionLabel{font-size:11px;font-weight:800;color:rgba(17,18,20,.48);padding:0 4px 10px}
+#pg2026 .pg-sectionLabel-spaced{margin-top:20px}
+#pg2026 .pg-categoryNav{display:grid;gap:9px}
+#pg2026 .pg-navCard{min-height:66px;border-radius:19px;padding:9px 11px;background:rgba(255,255,255,.88);border:1px solid var(--pg-line);text-decoration:none!important;color:var(--pg-ink)!important;display:grid;grid-template-columns:44px 1fr auto;align-items:center;gap:11px;transition:var(--pg-t);box-shadow:0 8px 19px rgba(26,18,12,.035)}
+#pg2026 .pg-navCard:hover{transform:translateY(-2px);border-color:rgba(168,87,23,.2);background:#fff;box-shadow:0 14px 28px rgba(26,18,12,.075)}
+#pg2026 .pg-navIcon{width:44px;height:44px;border-radius:15px;display:grid;place-items:center;background:linear-gradient(145deg,rgba(168,87,23,.13),rgba(211,154,82,.065));border:1px solid rgba(168,87,23,.12);color:var(--pg-brand)}
+#pg2026 .pg-navIcon svg{width:21px;height:21px;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+#pg2026 .pg-navCopy{display:flex;flex-direction:column;gap:3px;min-width:0}
+#pg2026 .pg-navCopy strong{font-size:13px;line-height:1.3}
+#pg2026 .pg-navCopy small{font-size:10px;color:rgba(17,18,20,.5);font-weight:700;line-height:1.4}
+#pg2026 .pg-navArrow{color:var(--pg-brand);font-size:20px;font-weight:800}
+#pg2026 .pg-mainLinks{display:grid;gap:8px}
+#pg2026 .pg-mainLink{min-height:50px;padding:0 13px;border-radius:16px;display:flex;align-items:center;justify-content:space-between;text-decoration:none!important;color:var(--pg-ink)!important;border:1px solid var(--pg-line);background:rgba(255,255,255,.86);font-size:12px;font-weight:800;transition:var(--pg-t)}
+#pg2026 .pg-mainLink span{display:flex;align-items:center;gap:10px}
+#pg2026 .pg-mainLink svg{width:18px;height:18px;fill:none;stroke:var(--pg-brand);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#pg2026 .pg-mainLink b{font-size:18px;color:var(--pg-brand)}
+#pg2026 .pg-mainLink:hover{background:#fff;border-color:rgba(168,87,23,.2);transform:translateX(-2px)}
+#pg2026 .pg-drawerTrust{margin-top:18px;padding:13px;border-radius:18px;display:flex;align-items:center;gap:11px;background:linear-gradient(135deg,rgba(168,87,23,.1),rgba(211,154,82,.05));border:1px solid rgba(168,87,23,.12)}
+#pg2026 .pg-drawerTrust>svg{width:28px;height:28px;fill:none;stroke:var(--pg-brand);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:0 0 28px}
+#pg2026 .pg-drawerTrust span{display:flex;flex-direction:column;gap:3px}
+#pg2026 .pg-drawerTrust strong{font-size:11px}.pg-drawerTrust small{font-size:9px;color:rgba(17,18,20,.54);font-weight:700;line-height:1.5}
+
+#pg2026 .pg-cartHead{padding:20px 18px 15px;border-bottom:1px solid var(--pg-line);background:linear-gradient(180deg,#fff,#fbf7f2)}
+#pg2026 .pg-cartBody{flex:1;overflow:auto;padding:14px 12px 4px;overscroll-behavior:contain;transition:opacity 180ms ease}
+#pg2026 .pg-cartBody.is-busy{opacity:.68;pointer-events:none}
+#pg2026 .pg-cartLoading{min-height:260px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:11px;color:rgba(17,18,20,.55);font-size:12px;font-weight:800}
+#pg2026 .pg-spinner{width:27px;height:27px;border-radius:50%;border:3px solid rgba(168,87,23,.14);border-top-color:var(--pg-brand);display:block;animation:pg-spin .75s linear infinite}
+@keyframes pg-spin{to{transform:rotate(360deg)}}
+#pg2026 .pg-cartEmpty{min-height:300px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:28px 20px}
+#pg2026 .pg-emptyIcon{width:76px;height:76px;border-radius:25px;display:grid;place-items:center;background:linear-gradient(145deg,rgba(168,87,23,.12),rgba(211,154,82,.06));border:1px solid rgba(168,87,23,.13);color:var(--pg-brand);margin-bottom:15px}
+#pg2026 .pg-emptyIcon svg{width:34px;height:34px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+#pg2026 .pg-cartEmpty strong{font-size:15px;margin-bottom:6px}
+#pg2026 .pg-cartEmpty p{font-size:11px;color:rgba(17,18,20,.53);font-weight:700;line-height:1.65;margin:0 0 15px}
+#pg2026 .pg-emptyShop{min-height:43px;padding:0 16px;border-radius:14px;display:inline-flex;align-items:center;justify-content:center;text-decoration:none!important;background:linear-gradient(135deg,var(--pg-brand),var(--pg-brand2));color:#fff!important;font-size:11px;font-weight:800;box-shadow:0 10px 22px rgba(168,87,23,.18)}
+#pg2026 .pg-cartItems{display:grid;gap:10px}
+#pg2026 .pg-cartItem{display:grid;grid-template-columns:78px 1fr;gap:11px;padding:10px;border-radius:20px;border:1px solid var(--pg-line);background:linear-gradient(180deg,#fff,#fbf8f4);box-shadow:0 8px 20px rgba(26,18,12,.045);transition:220ms ease}
+#pg2026 .pg-cartItem.is-removing{opacity:.35;transform:scale(.975)}
+#pg2026 .pg-cartItemImg{width:78px;height:78px;border-radius:16px;overflow:hidden;border:1px solid var(--pg-line);background:#fff;display:block}
+#pg2026 .pg-cartItemImg img{width:100%;height:100%;object-fit:cover;display:block}
+#pg2026 .pg-cartItemMeta{min-width:0;display:flex;flex-direction:column;gap:7px;justify-content:center}
+#pg2026 .pg-cartItemName{font-size:12px;font-weight:800;color:var(--pg-ink);line-height:1.55;text-decoration:none!important;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#pg2026 .pg-cartItemPriceRow{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+#pg2026 .pg-cartItemPrice{font-size:12px;font-weight:800;color:var(--pg-brand)}
+#pg2026 .pg-cartItemPrice .woocommerce-Price-amount{color:inherit}
+#pg2026 .pg-cartItemOld{font-size:10px;font-weight:700;color:rgba(17,18,20,.4);text-decoration:line-through}
+#pg2026 .pg-cartItemControls{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#pg2026 .pg-qtyBox{display:flex;align-items:center;justify-content:center;gap:6px;border:1px solid var(--pg-line);background:#fff;border-radius:13px;padding:3px}
+#pg2026 .pg-qtyBtn{width:28px;height:28px;min-width:28px;border-radius:9px;border:0;background:rgba(17,18,20,.045);color:var(--pg-ink);font-weight:900;cursor:pointer;display:grid!important;place-items:center!important;line-height:1!important;padding:0!important;font-size:16px;transition:var(--pg-t)}
+#pg2026 .pg-qtyBtn:hover{background:rgba(168,87,23,.1);color:var(--pg-brand)}
+#pg2026 .pg-qtyBtn:disabled,#pg2026 .pg-removeBtn:disabled{opacity:.4;cursor:not-allowed}
+#pg2026 .pg-qtyNum{min-width:24px;text-align:center;font-size:11px;font-weight:800;color:var(--pg-ink);line-height:1}
+#pg2026 .pg-removeBtn{width:34px;height:34px;min-width:34px;border-radius:11px;border:1px solid rgba(184,40,40,.12);background:rgba(184,40,40,.045);color:#a72c2c;cursor:pointer;display:grid!important;place-items:center!important;padding:0!important;transition:var(--pg-t)}
+#pg2026 .pg-removeBtn:hover{background:rgba(184,40,40,.1);transform:translateY(-1px)}
+#pg2026 .pg-removeBtn svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+#pg2026 .pg-cartFoot{padding:14px 15px calc(15px + env(safe-area-inset-bottom));border-top:1px solid var(--pg-line);background:linear-gradient(180deg,rgba(255,255,255,.98),rgba(248,244,239,.99));box-shadow:0 -14px 30px rgba(26,18,12,.045)}
+#pg2026 .pg-cartTotal{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 2px 6px;font-size:13px;font-weight:800;color:var(--pg-ink)}
+#pg2026 .pg-cartTotal strong{color:var(--pg-brand);font-size:17px}.pg-cartTotal strong .woocommerce-Price-amount{color:inherit}
+#pg2026 .pg-cartNote{font-size:9px;color:rgba(17,18,20,.48);font-weight:700;margin-bottom:11px}
+#pg2026 .pg-cartBtns{display:grid;grid-template-columns:1.1fr .9fr;gap:9px}
+#pg2026 .pg-cartBtn{min-height:48px;border-radius:16px;display:flex;align-items:center;justify-content:center;text-decoration:none!important;font-size:12px;font-weight:800;padding:0 11px;transition:var(--pg-t)}
+#pg2026 .pg-cartBtnPrimary{background:linear-gradient(135deg,var(--pg-brand),var(--pg-brand2));color:#fff!important;box-shadow:0 12px 26px rgba(168,87,23,.18)}
+#pg2026 .pg-cartBtnSecondary{background:#fff;color:var(--pg-ink)!important;border:1px solid var(--pg-line)}
+#pg2026 .pg-cartBtn:hover{transform:translateY(-2px);filter:brightness(1.03)}
+#pg2026 .pg-cartFoot.is-empty .pg-cartBtnPrimary{opacity:.45;pointer-events:none;box-shadow:none}
+
+#pg2026 .pg-toastWrap{position:fixed;left:16px;bottom:18px;z-index:30000;display:flex;flex-direction:column;gap:10px;pointer-events:none}
+#pg2026 .pg-toast{min-width:245px;max-width:min(88vw,360px);background:linear-gradient(180deg,rgba(20,21,23,.98),rgba(8,9,10,.99));color:#fff;border:1px solid rgba(255,255,255,.09);border-right:4px solid var(--pg-brand);border-radius:19px;box-shadow:0 20px 46px rgba(0,0,0,.27);padding:12px 13px;display:flex;align-items:center;gap:10px;transform:translateY(16px) scale(.96);opacity:0;transition:260ms var(--pg-ease)}
+#pg2026 .pg-toast.show{opacity:1;transform:translateY(0) scale(1)}
+#pg2026 .pg-toast.is-error{border-right-color:#b33131}
+#pg2026 .pg-toastIcon{width:35px;height:35px;min-width:35px;border-radius:12px;display:grid;place-items:center;background:linear-gradient(135deg,var(--pg-brand),var(--pg-brand2));color:#fff;font-weight:800;font-size:15px}
+#pg2026 .pg-toast.is-error .pg-toastIcon{background:linear-gradient(135deg,#9e2525,#d45d5d)}
+#pg2026 .pg-toastText{display:flex;flex-direction:column;gap:3px;min-width:0}
+#pg2026 .pg-toastTitle{font-size:12px;font-weight:800;color:#fff;line-height:1.3}
+#pg2026 .pg-toastSub{font-size:10px;font-weight:700;color:rgba(255,255,255,.65);line-height:1.45}
+
+@media (min-width:1100px){#pg2026 .pg-drawer{width:410px}#pg2026 .pg-cartDrawer{width:450px}}
+@media (max-width:782px){body.admin-bar #pg2026 .pg-header{top:58px}}
+@media (max-width:760px){
+  :root{--pg-btn:46px;--pg-icon:22px;--pg-header-h:66px}
+  body.pg2026-has-header{padding-top:88px!important}
+  #pg2026 .pg-header{top:10px}
+  #pg2026 .pg-shell{width:calc(100% - 20px);padding:0 10px;gap:8px;border-radius:21px}
+  #pg2026 .pg-right,#pg2026 .pg-left{gap:8px}
+  #pg2026 .pg-logoMark{width:34px;height:34px;flex-basis:34px;border-radius:12px}
+  #pg2026 .pg-logoMark svg{width:25px;height:25px}
+  #pg2026 .pg-logoText{font-size:17px}
+  #pg2026 .pg-logoSub{font-size:6.5px;letter-spacing:1.9px}
+  #pg2026 .pg-searchOverlay{padding-top:88px}
+  #pg2026 .pg-searchModal{border-radius:24px}
+  #pg2026 .pg-searchTop{padding:16px 15px 13px}
+  #pg2026 .pg-searchTitle{font-size:15px}
+  #pg2026 .pg-searchbar{grid-template-columns:1fr;padding:14px 14px 7px}
+  #pg2026 .pg-go{width:100%}
+  #pg2026 .pg-searchHint{padding-inline:16px}
+  #pg2026 .pg-item{grid-template-columns:58px 1fr auto}
+  #pg2026 .pg-thumb{width:58px;height:58px}
+  #pg2026 .pg-toastWrap{left:10px;right:10px;bottom:calc(12px + env(safe-area-inset-bottom))}
+  #pg2026 .pg-toast{max-width:100%;min-width:0}
+}
+@media (max-width:420px){
+  :root{--pg-btn:44px;--pg-icon:21px}
+  #pg2026 .pg-shell{grid-template-columns:auto 1fr auto;padding:0 8px}
+  #pg2026 .pg-logo{gap:7px}
+  #pg2026 .pg-logoText{font-size:16px}
+  #pg2026 .pg-logoSub{display:none}
+  #pg2026 .pg-drawer{width:min(345px,93vw)}
+  #pg2026 .pg-cartDrawer{width:min(370px,96vw)}
+  #pg2026 .pg-cartBtns{grid-template-columns:1fr 1fr}
+}
+@media (max-width:350px){
+  #pg2026 .pg-logoMark{display:none}
+  #pg2026 .pg-logoText{font-size:15px}
+  #pg2026 .pg-cartItem{grid-template-columns:68px 1fr}
+  #pg2026 .pg-cartItemImg{width:68px;height:68px}
+  #pg2026 .pg-cartBtns{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion:reduce){#pg2026,#pg2026 *{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+CSS;
+	}
+
+	private static function javascript() {
+		return <<<'JS'
+(function(){
+  'use strict';
+
+  if (window.PGHeader2026Initialized) return;
+  window.PGHeader2026Initialized = true;
+
+  const config = window.PG2026_CONFIG || {};
+  const i18n = config.i18n || {};
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+  const PG = {
+    cartData: null,
+    cartBusy: false,
+    syncPromise: null,
+    syncTimer: null,
+    searchTimer: null,
+    searchController: null,
+    lastFocus: null,
+    lastSearch: '',
+
+    init(){
+      this.cache();
+      if (!this.root) return;
+
+      this.bind();
+      document.body.classList.add('pg2026-has-header');
+      this.updateBadge(Number(this.badge?.dataset.count || 0));
+      this.handleScroll();
+      this.syncCart(false).catch(() => {});
+    },
+
+    cache(){
+      this.root = $('#pg2026');
+      this.header = $('.pg-header', this.root);
+      this.searchOverlay = $('#pg-searchOverlay');
+      this.openSearchBtn = $('#pg-open-search');
+      this.closeSearchBtn = $('#pg-close-search');
+      this.searchInput = $('#pg-q');
+      this.searchGo = $('#pg-go');
+      this.searchResults = $('#pg-results');
+
+      this.overlay = $('#pg-overlay');
+      this.drawer = $('#pg-drawer');
+      this.openDrawerBtn = $('#pg-open-drawer');
+      this.closeDrawerBtn = $('#pg-close');
+
+      this.cartDrawer = $('#pg-cartDrawer');
+      this.openCartBtn = $('#pg-open-cart');
+      this.cartCloseBtn = $('#pg-cartClose');
+      this.cartBody = $('#pg-cartBody');
+      this.cartTotal = $('#pg-cartTotalPrice');
+      this.cartFoot = $('#pg-cartFoot');
+      this.cartHeadCount = $('#pg-cart-head-count');
+      this.checkoutBtn = $('#pg-checkout-btn');
+      this.toastWrap = $('#pg-toastWrap');
+      this.badge = $('#pg-cart-count');
+    },
+
+    refreshRefs(){
+      this.badge = $('#pg-cart-count');
+      this.cartBody = $('#pg-cartBody');
+      this.cartTotal = $('#pg-cartTotalPrice');
+      this.cartFoot = $('#pg-cartFoot');
+      this.cartHeadCount = $('#pg-cart-head-count');
+      this.checkoutBtn = $('#pg-checkout-btn');
+    },
+
+    bind(){
+      this.openDrawerBtn?.addEventListener('click', () => this.openMenu());
+      this.closeDrawerBtn?.addEventListener('click', () => this.closeDrawers());
+      this.openCartBtn?.addEventListener('click', () => this.openCart());
+      this.cartCloseBtn?.addEventListener('click', () => this.closeDrawers());
+      this.overlay?.addEventListener('click', () => this.closeDrawers());
+
+      this.openSearchBtn?.addEventListener('click', () => this.openSearch());
+      this.closeSearchBtn?.addEventListener('click', () => this.closeSearch());
+      this.searchOverlay?.addEventListener('click', (event) => {
+        if (event.target === this.searchOverlay) this.closeSearch();
+      });
+
+      this.searchGo?.addEventListener('click', () => this.submitSearch());
+      this.searchInput?.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          this.submitSearch();
+        }
+      });
+
+      this.searchInput?.addEventListener('input', (event) => {
+        const value = event.target.value.trim();
+        clearTimeout(this.searchTimer);
+
+        if (value.length < Number(config.minSearch || 3)) {
+          this.lastSearch = '';
+          this.renderSearchState(value.length ? (i18n.minChars || '') : '');
+          if (this.searchController) this.searchController.abort();
+          return;
+        }
+
+        this.searchTimer = setTimeout(() => this.fetchSearch(value), 260);
+      });
+
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+          this.closeSearch();
+          this.closeDrawers();
+        }
+      });
+
+      document.addEventListener('click', (event) => {
+        const qtyButton = event.target.closest('.pg-qtyBtn');
+        if (qtyButton) {
+          event.preventDefault();
+          const key = qtyButton.dataset.key || '';
+          const action = qtyButton.dataset.action || '';
+          if (key && action) this.changeQty(key, action);
+          return;
+        }
+
+        const removeButton = event.target.closest('.pg-removeBtn');
+        if (removeButton) {
+          event.preventDefault();
+          const key = removeButton.dataset.key || '';
+          if (key) this.removeItem(key, removeButton);
+        }
+      }, true);
+
+      document.addEventListener('submit', (event) => {
+        if (event.target.closest('form.cart')) this.scheduleSync(850, false);
+      }, true);
+
+      window.addEventListener('scroll', () => this.handleScroll(), { passive: true });
+
+      if (window.jQuery) {
+        jQuery(document.body).on('added_to_cart', () => {
+          this.toast(i18n.addedTitle || 'تمت إضافة المنتج', i18n.addedSub || '');
+          this.scheduleSync(100, this.isCartOpen());
+        });
+
+        jQuery(document.body).on('removed_from_cart updated_wc_div updated_cart_totals wc_fragments_refreshed', () => {
+          this.scheduleSync(110, this.isCartOpen());
+        });
+      }
+
+      document.addEventListener('pg_cart_added', () => this.scheduleSync(80, this.isCartOpen()));
+      document.addEventListener('pg_cart_updated', () => this.scheduleSync(80, this.isCartOpen()));
+    },
+
+    handleScroll(){
+      this.header?.classList.toggle('is-scrolled', window.scrollY > 18);
+    },
+
+    lockBody(){
+      document.body.classList.add('pg2026-lock');
+    },
+
+    unlockBodyIfClear(){
+      const drawerOpen = this.drawer?.classList.contains('on') || this.cartDrawer?.classList.contains('on');
+      const searchOpen = this.searchOverlay?.classList.contains('on');
+      if (!drawerOpen && !searchOpen) document.body.classList.remove('pg2026-lock');
+    },
+
+    rememberFocus(){
+      this.lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    },
+
+    restoreFocus(){
+      const target = this.lastFocus;
+      this.lastFocus = null;
+      if (target && document.contains(target)) setTimeout(() => target.focus(), 40);
+    },
+
+    openMenu(){
+      this.rememberFocus();
+      this.closeCartOnly();
+      this.drawer?.classList.add('on');
+      this.drawer?.setAttribute('aria-hidden', 'false');
+      this.overlay?.classList.add('on');
+      this.overlay?.setAttribute('aria-hidden', 'false');
+      this.openDrawerBtn?.setAttribute('aria-expanded', 'true');
+      this.lockBody();
+      setTimeout(() => this.closeDrawerBtn?.focus(), 70);
+    },
+
+    async openCart(){
+      this.rememberFocus();
+      this.closeMenuOnly();
+      this.cartDrawer?.classList.add('on');
+      this.cartDrawer?.setAttribute('aria-hidden', 'false');
+      this.overlay?.classList.add('on');
+      this.overlay?.setAttribute('aria-hidden', 'false');
+      this.openCartBtn?.setAttribute('aria-expanded', 'true');
+      this.lockBody();
+      setTimeout(() => this.cartCloseBtn?.focus(), 70);
+
+      this.renderCartLoading();
+      try {
+        await this.syncCart(true);
+      } catch (error) {
+        this.renderCartError();
+      }
+    },
+
+    closeMenuOnly(){
+      this.drawer?.classList.remove('on');
+      this.drawer?.setAttribute('aria-hidden', 'true');
+      this.openDrawerBtn?.setAttribute('aria-expanded', 'false');
+    },
+
+    closeCartOnly(){
+      this.cartDrawer?.classList.remove('on');
+      this.cartDrawer?.setAttribute('aria-hidden', 'true');
+      this.openCartBtn?.setAttribute('aria-expanded', 'false');
+    },
+
+    closeDrawers(){
+      const wasOpen = this.drawer?.classList.contains('on') || this.cartDrawer?.classList.contains('on');
+      this.closeMenuOnly();
+      this.closeCartOnly();
+      this.overlay?.classList.remove('on');
+      this.overlay?.setAttribute('aria-hidden', 'true');
+      this.unlockBodyIfClear();
+      if (wasOpen) this.restoreFocus();
+    },
+
+    openSearch(){
+      this.rememberFocus();
+      this.closeDrawers();
+      this.searchOverlay?.classList.add('on');
+      this.searchOverlay?.setAttribute('aria-hidden', 'false');
+      this.openSearchBtn?.setAttribute('aria-expanded', 'true');
+      this.lockBody();
+      setTimeout(() => this.searchInput?.focus(), 80);
+    },
+
+    closeSearch(){
+      const wasOpen = this.searchOverlay?.classList.contains('on');
+      this.searchOverlay?.classList.remove('on');
+      this.searchOverlay?.setAttribute('aria-hidden', 'true');
+      this.openSearchBtn?.setAttribute('aria-expanded', 'false');
+      if (this.searchController) this.searchController.abort();
+      this.unlockBodyIfClear();
+      if (wasOpen) this.restoreFocus();
+    },
+
+    submitSearch(){
+      const value = this.searchInput?.value.trim() || '';
+      if (!value) return;
+      const target = new URL(config.searchUrl || '/', window.location.origin);
+      target.searchParams.set('s', value);
+      target.searchParams.set('post_type', 'product');
+      window.location.href = target.toString();
+    },
+
+    isCartOpen(){
+      return !!this.cartDrawer?.classList.contains('on');
+    },
+
+    escapeHtml(value){
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    },
+
+    escapeAttr(value){
+      return this.escapeHtml(value).replace(/`/g, '&#096;');
+    },
+
+    async post(action, data = {}, signal = undefined){
+      const body = new URLSearchParams();
+      body.set('action', action);
+      body.set('nonce', config.nonce || '');
+      Object.entries(data).forEach(([key, value]) => body.set(key, String(value)));
+
+      const response = await fetch(config.ajaxUrl || '/wp-admin/admin-ajax.php', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+        body: body.toString(),
+        signal
+      });
+
+      let payload = null;
+      try {
+        payload = await response.json();
+      } catch (error) {
+        throw new Error(i18n.networkError || 'Network error');
+      }
+
+      if (!response.ok || !payload?.success) {
+        const message = payload?.data?.message || i18n.networkError || 'Request failed';
+        throw new Error(message);
+      }
+
+      return payload.data || {};
+    },
+
+    updateBadge(count){
+      this.refreshRefs();
+      const safeCount = Math.max(0, Number(count || 0));
+      if (this.badge) {
+        this.badge.textContent = String(safeCount);
+        this.badge.dataset.count = String(safeCount);
+        this.badge.classList.toggle('on', safeCount > 0);
+        this.badge.classList.toggle('is-on', safeCount > 0);
+      }
+      if (this.cartHeadCount) this.cartHeadCount.textContent = String(safeCount);
+    },
+
+    scheduleSync(delay = 160, render = false){
+      clearTimeout(this.syncTimer);
+      this.syncTimer = setTimeout(() => this.syncCart(render).catch(() => {}), delay);
+    },
+
+    async syncCart(render = false){
+      if (this.syncPromise) {
+        await this.syncPromise;
+        if (render && this.cartData) this.renderCart(this.cartData);
+        return this.cartData;
+      }
+
+      this.syncPromise = this.post('pg2026_get_cart')
+        .then((data) => {
+          this.cartData = data;
+          this.updateBadge(data.count || 0);
+          if (render) this.renderCart(data);
+          return data;
+        })
+        .finally(() => {
+          this.syncPromise = null;
+        });
+
+      return this.syncPromise;
+    },
+
+    renderCartLoading(){
+      this.refreshRefs();
+      if (!this.cartBody) return;
+      this.cartBody.innerHTML = `<div class="pg-cartLoading"><span class="pg-spinner"></span><span>${this.escapeHtml(i18n.loadingCart || '')}</span></div>`;
+    },
+
+    renderCartError(){
+      this.refreshRefs();
+      if (!this.cartBody) return;
+      this.cartBody.innerHTML = `
+        <div class="pg-cartEmpty">
+          <span class="pg-emptyIcon"><svg viewBox="0 0 24 24"><path d="M12 8v5"></path><path d="M12 17h.01"></path><path d="M10.3 3.8 2.6 18a2 2 0 0 0 1.8 3h15.2a2 2 0 0 0 1.8-3L13.7 3.8a2 2 0 0 0-3.4 0Z"></path></svg></span>
+          <strong>${this.escapeHtml(i18n.loadFailed || '')}</strong>
+          <p>${this.escapeHtml(i18n.tryAgain || '')}</p>
+          <button class="pg-emptyShop" type="button" id="pg-retry-cart">${this.escapeHtml(i18n.tryAgain || '')}</button>
+        </div>`;
+      $('#pg-retry-cart')?.addEventListener('click', () => this.openCart());
+    },
+
+    renderCart(cart){
+      this.refreshRefs();
+      this.cartData = cart || { items: [], count: 0, total_html: '' };
+      const items = Array.isArray(this.cartData.items) ? this.cartData.items : [];
+
+      this.updateBadge(this.cartData.count || 0);
+      if (this.cartTotal) this.cartTotal.innerHTML = this.cartData.total_html || '';
+      this.cartFoot?.classList.toggle('is-empty', items.length === 0);
+      this.checkoutBtn?.setAttribute('aria-disabled', items.length ? 'false' : 'true');
+
+      if (!this.cartBody) return;
+
+      if (!items.length) {
+        this.cartBody.innerHTML = `
+          <div class="pg-cartEmpty">
+            <span class="pg-emptyIcon"><svg viewBox="0 0 24 24"><path d="M7.2 7h13.3l-1.1 6.8a2.2 2.2 0 0 1-2.2 1.8H9.5a2.2 2.2 0 0 1-2.2-1.8L5.8 5A1.8 1.8 0 0 0 4 3.5H2.5"></path><circle cx="9.3" cy="19.5" r="1.2"></circle><circle cx="17.7" cy="19.5" r="1.2"></circle></svg></span>
+            <strong>${this.escapeHtml(i18n.emptyCart || '')}</strong>
+            <p>${this.escapeHtml(i18n.emptyCartSub || '')}</p>
+            <a class="pg-emptyShop" href="${this.escapeAttr(config.shopUrl || '#')}">${this.escapeHtml(i18n.browseShop || '')}</a>
+          </div>`;
+        return;
+      }
+
+      this.cartBody.innerHTML = `
+        <div class="pg-cartItems">
+          ${items.map((item) => {
+            const key = this.escapeAttr(item.key || '');
+            const name = this.escapeHtml(item.name || '');
+            const image = this.escapeAttr(item.thumbnail || '');
+            const link = this.escapeAttr(item.permalink || '');
+            const qty = Math.max(1, Number(item.quantity || 1));
+            const max = Number(item.max_quantity || 0);
+            const plusDisabled = this.cartBusy || item.sold_individually || (max > 0 && qty >= max);
+            const disabled = this.cartBusy ? 'disabled' : '';
+            const imageMarkup = image ? `<img src="${image}" alt="" loading="lazy" decoding="async">` : '';
+            const imageLink = link ? `<a class="pg-cartItemImg" href="${link}">${imageMarkup}</a>` : `<span class="pg-cartItemImg">${imageMarkup}</span>`;
+            const nameMarkup = link ? `<a class="pg-cartItemName" href="${link}">${name}</a>` : `<span class="pg-cartItemName">${name}</span>`;
+
+            return `
+              <article class="pg-cartItem" data-key="${key}">
+                ${imageLink}
+                <div class="pg-cartItemMeta">
+                  ${nameMarkup}
+                  <div class="pg-cartItemPriceRow">
+                    <span class="pg-cartItemPrice">${item.line_total_html || ''}</span>
+                    ${item.line_old_html ? `<span class="pg-cartItemOld">${item.line_old_html}</span>` : ''}
+                  </div>
+                  <div class="pg-cartItemControls">
+                    <div class="pg-qtyBox" aria-label="الكمية">
+                      <button type="button" class="pg-qtyBtn" data-key="${key}" data-action="plus" aria-label="زيادة الكمية" ${plusDisabled ? 'disabled' : ''}>+</button>
+                      <span class="pg-qtyNum">${qty}</span>
+                      <button type="button" class="pg-qtyBtn" data-key="${key}" data-action="minus" aria-label="تقليل الكمية" ${disabled}>−</button>
+                    </div>
+                    <button type="button" class="pg-removeBtn" data-key="${key}" aria-label="حذف المنتج" ${disabled}>
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"></path><path d="M8 6V4.8c0-.7.5-1.3 1.2-1.3h5.6c.7 0 1.2.6 1.2 1.3V6"></path><path d="m19 6-1 13c-.1 1-1 1.8-2 1.8H8c-1 0-1.9-.8-2-1.8L5 6"></path><path d="M10 10.5v6"></path><path d="M14 10.5v6"></path></svg>
+                    </button>
+                  </div>
+                </div>
+              </article>`;
+          }).join('')}
+        </div>`;
+
+      this.setBusy(this.cartBusy);
+    },
+
+    setBusy(state){
+      this.cartBusy = !!state;
+      this.refreshRefs();
+      this.cartBody?.classList.toggle('is-busy', this.cartBusy);
+      $$('.pg-qtyBtn, .pg-removeBtn', this.cartBody || document).forEach((button) => {
+        if (this.cartBusy) {
+          button.dataset.pgWasDisabled = button.disabled ? '1' : '0';
+          button.disabled = true;
+        } else if (button.dataset.pgWasDisabled !== '1') {
+          button.disabled = false;
+          delete button.dataset.pgWasDisabled;
+        } else {
+          delete button.dataset.pgWasDisabled;
+        }
+      });
+    },
+
+    cloneCart(){
+      if (!this.cartData) return null;
+      try {
+        return typeof structuredClone === 'function' ? structuredClone(this.cartData) : JSON.parse(JSON.stringify(this.cartData));
+      } catch (error) {
+        return null;
+      }
+    },
+
+    localQty(key, quantity){
+      const item = this.cartData?.items?.find((entry) => entry.key === key);
+      if (!item) return false;
+      item.quantity = quantity;
+      this.cartData.count = this.cartData.items.reduce((sum, entry) => sum + Number(entry.quantity || 0), 0);
+      this.renderCart(this.cartData);
+      return true;
+    },
+
+    localRemove(key){
+      if (!Array.isArray(this.cartData?.items)) return false;
+      const oldLength = this.cartData.items.length;
+      this.cartData.items = this.cartData.items.filter((entry) => entry.key !== key);
+      if (oldLength === this.cartData.items.length) return false;
+      this.cartData.count = this.cartData.items.reduce((sum, entry) => sum + Number(entry.quantity || 0), 0);
+      if (!this.cartData.items.length) this.cartData.total_html = '';
+      this.renderCart(this.cartData);
+      return true;
+    },
+
+    async changeQty(key, action){
+      if (this.cartBusy || !Array.isArray(this.cartData?.items)) return;
+      const item = this.cartData.items.find((entry) => entry.key === key);
+      if (!item) return;
+
+      const previous = this.cloneCart();
+      const current = Math.max(1, Number(item.quantity || 1));
+      let next = action === 'plus' ? current + 1 : current - 1;
+      const max = Number(item.max_quantity || 0);
+
+      if (item.sold_individually) next = 1;
+      if (max > 0) next = Math.min(next, max);
+      if (next <= 0) return this.removeItem(key);
+      if (next === current) return;
+
+      this.setBusy(true);
+      this.localQty(key, next);
+
+      try {
+        const data = await this.post('pg2026_update_qty', { key, quantity: next });
+        this.renderCart(data);
+        this.toast(i18n.updatedTitle || '', i18n.updatedSub || '');
+        document.dispatchEvent(new CustomEvent('pg_cart_updated', { detail: data }));
+        if (window.jQuery) jQuery(document.body).trigger('wc_fragment_refresh');
+      } catch (error) {
+        if (previous) this.renderCart(previous);
+        this.toast(i18n.updateFailed || '', error.message || i18n.tryAgain || '', true);
+        this.scheduleSync(100, true);
+      } finally {
+        this.setBusy(false);
+      }
+    },
+
+    async removeItem(key, button = null){
+      if (this.cartBusy || !Array.isArray(this.cartData?.items)) return;
+      const exists = this.cartData.items.some((entry) => entry.key === key);
+      if (!exists) return;
+
+      const previous = this.cloneCart();
+      const card = button?.closest('.pg-cartItem');
+      card?.classList.add('is-removing');
+      this.setBusy(true);
+      this.localRemove(key);
+
+      try {
+        const data = await this.post('pg2026_remove_item', { key });
+        this.renderCart(data);
+        this.toast(i18n.removedTitle || '', i18n.removedSub || '');
+        document.dispatchEvent(new CustomEvent('pg_cart_updated', { detail: data }));
+        if (window.jQuery) jQuery(document.body).trigger('wc_fragment_refresh');
+      } catch (error) {
+        if (previous) this.renderCart(previous);
+        this.toast(i18n.updateFailed || '', error.message || i18n.tryAgain || '', true);
+        this.scheduleSync(100, true);
+      } finally {
+        this.setBusy(false);
+      }
+    },
+
+    renderSearchState(message, loading = false){
+      if (!this.searchResults) return;
+      if (!message) {
+        this.searchResults.innerHTML = '';
+        return;
+      }
+      this.searchResults.innerHTML = `<div class="pg-resultState">${loading ? '<span class="pg-spinner"></span>' : ''}${this.escapeHtml(message)}</div>`;
+    },
+
+    async fetchSearch(query){
+      if (query === this.lastSearch) return;
+      this.lastSearch = query;
+
+      if (this.searchController) this.searchController.abort();
+      this.searchController = new AbortController();
+      this.renderSearchState(i18n.searching || '', true);
+
+      try {
+        const data = await this.post('pg2026_search_products', { query }, this.searchController.signal);
+        const items = Array.isArray(data.items) ? data.items : [];
+
+        if (!items.length) {
+          this.renderSearchState(i18n.noResults || '');
+          return;
+        }
+
+        this.searchResults.innerHTML = items.map((item) => `
+          <a class="pg-item" href="${this.escapeAttr(item.permalink || '#')}">
+            <img class="pg-thumb" src="${this.escapeAttr(item.thumbnail || '')}" alt="" loading="lazy" decoding="async">
+            <span>
+              <span class="pg-name">${this.escapeHtml(item.name || '')}</span>
+              <span class="pg-price">${item.price_html || ''}</span>
+            </span>
+            <span class="pg-resultArrow" aria-hidden="true">‹</span>
+          </a>`).join('');
+      } catch (error) {
+        if (error.name === 'AbortError') return;
+        this.renderSearchState(i18n.searchFailed || '');
+      }
+    },
+
+    toast(title, subtitle = '', error = false){
+      if (!this.toastWrap || !title) return;
+      const toast = document.createElement('div');
+      toast.className = `pg-toast${error ? ' is-error' : ''}`;
+      toast.innerHTML = `
+        <span class="pg-toastIcon">${error ? '!' : '✓'}</span>
+        <span class="pg-toastText">
+          <span class="pg-toastTitle">${this.escapeHtml(title)}</span>
+          ${subtitle ? `<span class="pg-toastSub">${this.escapeHtml(subtitle)}</span>` : ''}
+        </span>`;
+
+      this.toastWrap.appendChild(toast);
+      requestAnimationFrame(() => toast.classList.add('show'));
+      setTimeout(() => {
+        toast.classList.remove('show');
+        setTimeout(() => toast.remove(), 280);
+      }, 2600);
+    }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => PG.init(), { once: true });
+  } else {
+    PG.init();
+  }
+})();
+JS;
+	}
+}
+
+PG_Header_2026::init();
